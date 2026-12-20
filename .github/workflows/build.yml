@@ -1,1 +1,107 @@
+name: Build All Apps
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [alyazan-full, sultan-full]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: فك ضغط المشروع إن رُفع كملف zip
+        shell: pwsh
+        run: |
+          if (Test-Path "suite.zip") { Expand-Archive -Path suite.zip -DestinationPath . -Force }
+          if (Test-Path "license-public.json") { Copy-Item license-public.json editions/license-public.json -Force }
+          if (!(Test-Path "scripts/prepare.js")) { Write-Error "ملفات المشروع غير موجودة"; exit 1 }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 20
+      - name: تثبيت أدوات التشويش
+        run: npm ci --no-audit --no-fund
+      - name: تجهيز الإصدار
+        run: node scripts/prepare.js ${{ matrix.edition }} electron
+      - name: تثبيت الحزم
+        working-directory: build/${{ matrix.edition }}-electron
+        run: npm ci
+      - name: بناء exe
+        working-directory: build/${{ matrix.edition }}-electron
+        run: npx electron-builder --win --publish=never
+      - name: نشر الملف في Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = "build-${{ github.run_number }}"
+          gh release create $tag --title "Build ${{ github.run_number }}" --notes "نسخة تلقائية" --prerelease 2>$null
+          $files = Get-ChildItem "build/${{ matrix.edition }}-electron/dist/*.exe"
+          if (-not $files) { Write-Error "لم يُعثر على ملف exe"; exit 1 }
+          foreach ($f in $files) { gh release upload $tag $f.FullName --clobber }
+
+  android:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [alyazan-full, sultan-full]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: فك ضغط المشروع إن رُفع كملف zip
+        run: |
+          if [ -f suite.zip ]; then unzip -oq suite.zip; fi
+          if [ -f license-public.json ]; then cp license-public.json editions/license-public.json; fi
+          test -f scripts/prepare.js
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 20
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: تثبيت أدوات التشويش
+        run: npm ci --no-audit --no-fund
+      - name: تجهيز الإصدار
+        run: node scripts/prepare.js ${{ matrix.edition }} android
+      - name: تثبيت الحزم وإنشاء مشروع أندرويد
+        working-directory: build/${{ matrix.edition }}-android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          npm ci --no-audit --no-fund
+          npx cap add android
+          node ../../scripts/android-patch.js .
+          npx cap sync android
+      - name: بناء APK (Release)
+        working-directory: build/${{ matrix.edition }}-android/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+      - name: تسمية الملف
+        run: |
+          case "${{ matrix.edition }}" in
+            sultan-full)  OUT="AlSultan-Accounting.apk" ;;
+            *)            OUT="${{ matrix.edition }}.apk" ;;
+          esac
+          cp build/${{ matrix.edition }}-android/android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          echo "APK_NAME=$OUT" >> "$GITHUB_ENV"
+      - name: نشر الملف في Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" --title "Build ${{ github.run_number }}" --notes "نسخة تلقائية" --prerelease || true
+          gh release upload "$TAG" "$APK_NAME" --clobber
